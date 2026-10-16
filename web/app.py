@@ -4,12 +4,14 @@ import pandas as pd
 
 from dash import Dash, Input, Output, State, dcc, html
 from dash.exceptions import PreventUpdate
+from graphs.daily_energy_graph import build_daily_energy_graph
 from graphs.gas_graph import build_gas_graph
 from graphs.netto_power_graph import build_netto_power_graph
 from graphs.power_graph import build_power_graph
 
 
 CSV_DIRECTORY = Path("../build/logs").resolve()
+DAILY_ENERGY_FILE = "daily_energy.csv"
 VALUE_PRESETS = {
     "power": (
         "l1_consumption_kw",
@@ -163,6 +165,17 @@ def integrated_net_totals(df):
     return integrate(net_kw.clip(lower=0)), integrate((-net_kw).clip(lower=0))
 
 
+def list_daily_energy_months():
+    try:
+        df = read_csv(DAILY_ENERGY_FILE)
+    except Exception:
+        return []
+    if "date" not in df.columns:
+        return []
+    dates = pd.to_datetime(df["date"], errors="coerce").dropna()
+    return sorted(dates.dt.strftime("%Y-%m").unique(), reverse=True)
+
+
 def format_energy_total(value):
     if value is None:
         return "niet beschikbaar"
@@ -212,12 +225,22 @@ app.layout = html.Div(
                             {"label": "Vermogen", "value": "power_graph"},
                             {"label": "Netto vermogen", "value": "netto_power_graph"},
                             {"label": "Gas", "value": "gas_graph"},
+                            {"label": "Dagelijkse energie", "value": "daily_energy_graph"},
                         ],
                         value="power_graph",
                         inline=True,
                         labelStyle={"display": "inline-block", "marginRight": "12px"},
                     ),
                 ]),
+
+                html.Div([
+                html.Div([
+                    html.Label("Maand"),
+                    dcc.Dropdown(
+                        id="daily-month",
+                        clearable=False,
+                    ),
+                ], id="month-controls", style={"display": "none"}),
 
                 html.Div([
                     html.Label("Waarden in grafiek"),
@@ -236,6 +259,7 @@ app.layout = html.Div(
                         multi=True,
                     ),
                 ], id="power-value-controls"),
+                ]),
 
                 html.Button(
                     "Bestanden vernieuwen",
@@ -352,6 +376,24 @@ def toggle_power_controls(graph_type):
 
 
 @app.callback(
+    Output("month-controls", "style"),
+    Output("daily-month", "options"),
+    Output("daily-month", "value"),
+    Input("graph-type", "value"),
+    Input("refresh-files", "n_clicks"),
+    State("daily-month", "value"),
+)
+def update_month_controls(graph_type, _, current_month):
+    if graph_type != "daily_energy_graph":
+        return {"display": "none"}, [], None
+
+    months = list_daily_energy_months()
+    options = [{"label": month, "value": month} for month in months]
+    value = current_month if current_month in months else (months[0] if months else None)
+    return {}, options, value
+
+
+@app.callback(
     Output("value-columns", "value", allow_duplicate=True),
     Input("value-preset", "value"),
     State("value-columns", "options"),
@@ -370,8 +412,14 @@ def select_value_preset(preset, options):
     Input("csv-file", "value"),
     Input("value-columns", "value"),
     Input("graph-type", "value"),
+    Input("daily-month", "value"),
 )
-def update_graph(filename, value_columns, graph_type):
+def update_graph(filename, value_columns, graph_type, month):
+    if graph_type == "daily_energy_graph":
+        if not month:
+            raise PreventUpdate
+        return build_daily_energy_graph(read_csv(DAILY_ENERGY_FILE), month), []
+
     if not filename:
         raise PreventUpdate
 
