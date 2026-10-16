@@ -83,6 +83,20 @@ def daily_energy_totals(df):
     return totals
 
 
+def prepare_power_samples(df, power_columns):
+    if "timestamp" not in df.columns or not all(
+        column in df.columns for column in power_columns
+    ):
+        return None
+
+    samples = df[["timestamp", *power_columns]].copy()
+    samples["timestamp"] = pd.to_datetime(samples["timestamp"], errors="coerce")
+    samples = samples.dropna(subset=["timestamp"]).sort_values("timestamp")
+    elapsed_seconds = samples["timestamp"].diff().dt.total_seconds()
+    valid_interval = elapsed_seconds.gt(0) & elapsed_seconds.le(5)
+    return samples, elapsed_seconds, valid_interval
+
+
 def integrated_power_totals(df):
     consumption_columns = (
         "l1_consumption_kw",
@@ -95,16 +109,10 @@ def integrated_power_totals(df):
         "l3_injection_kw",
     )
     power_columns = consumption_columns + injection_columns
-    if "timestamp" not in df.columns or not all(
-        column in df.columns for column in power_columns
-    ):
+    prepared = prepare_power_samples(df, power_columns)
+    if prepared is None:
         return None, None
-
-    samples = df[["timestamp", *power_columns]].copy()
-    samples["timestamp"] = pd.to_datetime(samples["timestamp"], errors="coerce")
-    samples = samples.dropna(subset=["timestamp"]).sort_values("timestamp")
-    elapsed_seconds = samples["timestamp"].diff().dt.total_seconds()
-    valid_interval = elapsed_seconds.gt(0) & elapsed_seconds.le(5)
+    samples, elapsed_seconds, valid_interval = prepared
 
     def integrate(columns):
         total = 0
@@ -122,6 +130,37 @@ def integrated_power_totals(df):
         return total
 
     return integrate(consumption_columns), integrate(injection_columns)
+
+
+def integrated_net_totals(df):
+    consumption_columns = (
+        "l1_consumption_kw",
+        "l2_consumption_kw",
+        "l3_consumption_kw",
+    )
+    injection_columns = (
+        "l1_injection_kw",
+        "l2_injection_kw",
+        "l3_injection_kw",
+    )
+    prepared = prepare_power_samples(df, consumption_columns + injection_columns)
+    if prepared is None:
+        return None, None
+    samples, elapsed_seconds, valid_interval = prepared
+
+    net_kw = sum(
+        pd.to_numeric(samples[column], errors="coerce")
+        for column in consumption_columns
+    ) - sum(
+        pd.to_numeric(samples[column], errors="coerce")
+        for column in injection_columns
+    )
+
+    def integrate(power):
+        interval_energy = (power + power.shift(1)) * 0.5 * elapsed_seconds / 3600
+        return interval_energy.where(valid_interval).sum()
+
+    return integrate(net_kw.clip(lower=0)), integrate((-net_kw).clip(lower=0))
 
 
 def format_energy_total(value):
@@ -363,6 +402,7 @@ def update_graph(filename, value_columns, graph_type):
 
     consumption, injection = daily_energy_totals(df)
     integrated_consumption, integrated_injection = integrated_power_totals(df)
+    net_consumption, net_injection = integrated_net_totals(df)
     summary = [
         html.Div(
             f"Verbruikt: meterstanden {format_energy_total(consumption)} kWh | "
@@ -371,6 +411,10 @@ def update_graph(filename, value_columns, graph_type):
         html.Div(
             f"Geïnjecteerd: meterstanden {format_energy_total(injection)} kWh | "
             f"vermogensintegratie {format_energy_total(integrated_injection)} kWh"
+        ),
+        html.Div(
+            f"Netto afname: {format_energy_total(net_consumption)} kWh | "
+            f"netto injectie: {format_energy_total(net_injection)} kWh"
         ),
     ]
     return (
