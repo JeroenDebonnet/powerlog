@@ -2,8 +2,7 @@ import pandas as pd
 import plotly.graph_objects as go
 
 
-def build_daily_energy_graph(df, month):
-	"""Build a bar chart of daily consumption and injection for one month (YYYY-MM)."""
+def prepare_daily_energy_data(df, month):
 	df = df.copy()
 	df["date"] = pd.to_datetime(df["date"], errors="coerce")
 	df = df.dropna(subset=["date"]).sort_values("date")
@@ -17,7 +16,12 @@ def build_daily_energy_graph(df, month):
 		total = sum(pd.to_numeric(df[column], errors="coerce") for column in columns)
 		df[name] = total.diff().where(previous_is_yesterday)
 
-	df = df[df["date"].dt.strftime("%Y-%m") == month]
+	return df[df["date"].dt.strftime("%Y-%m") == month]
+
+
+def build_daily_energy_graph(df, month):
+	"""Build a bar chart of daily consumption and injection for one month (YYYY-MM)."""
+	df = prepare_daily_energy_data(df, month)
 
 	figure = go.Figure([
 		go.Bar(

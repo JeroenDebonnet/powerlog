@@ -4,7 +4,7 @@ import pandas as pd
 
 from dash import Dash, Input, Output, State, dcc, html
 from dash.exceptions import PreventUpdate
-from graphs.daily_energy_graph import build_daily_energy_graph
+from graphs.daily_energy_graph import build_daily_energy_graph, prepare_daily_energy_data
 from graphs.gas_graph import build_gas_graph
 from graphs.netto_power_graph import build_netto_power_graph
 from graphs.power_graph import build_power_graph
@@ -418,7 +418,21 @@ def update_graph(filename, value_columns, graph_type, month):
     if graph_type == "daily_energy_graph":
         if not month:
             raise PreventUpdate
-        return build_daily_energy_graph(read_csv(DAILY_ENERGY_FILE), month), []
+        df = read_csv(DAILY_ENERGY_FILE)
+        monthly_data = prepare_daily_energy_data(df, month)
+        consumption = monthly_data["meter_consumption_kwh"].sum(min_count=1)
+        injection = monthly_data["meter_injection_kwh"].sum(min_count=1)
+        consumption_total = format_energy_total(
+            None if pd.isna(consumption) else consumption
+        )
+        injection_total = format_energy_total(
+            None if pd.isna(injection) else injection
+        )
+        summary = html.Div(
+            f"Totaal meter consumption: {consumption_total} kWh | "
+            f"Totaal meter injection: {injection_total} kWh"
+        )
+        return build_daily_energy_graph(df, month), summary
 
     if not filename:
         raise PreventUpdate
