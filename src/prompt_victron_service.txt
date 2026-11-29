@@ -1,0 +1,474 @@
+Je werkt in mijn bestaande PowerLog-project. Dit is een C++-applicatie die op een Raspberry Pi 4 draait en via de P1-poort telegrammen van een Belgische digitale elektriciteitsmeter uitleest.
+
+DOEL
+
+Breid het bestaande project uit volgens deze architectuur:
+
+Belgische digitale meter
+  -> P1-poort
+  -> PowerLog C++ op Raspberry Pi
+  -> lokale MQTT-broker op Raspberry Pi
+  -> MQTT-to-Victron-D-Bus bridge op Cerbo GX
+  -> virtuele externe netmeter in Venus OS
+  -> Victron ESS-regeling
+
+De Victron-installatie bestaat uit:
+
+- Cerbo GX MK2 met recente Venus OS-versie en GUI v2
+- één MultiPlus-II, later mogelijk drie MultiPlus-II's
+- ESS Assistant actief in de MultiPlus
+- JK-PB2A16S20P V19 BMS
+- 16S EVE LiFePO4-pack van 314 Ah
+- JK-BMS verbonden met Cerbo GX via CAN-bus BMS LV op 500 kbit/s
+- DVCC actief
+- ESS gebruikt een externe netmeter
+- ESS-meerfasenregeling staat op "Totaal van alle fasen"
+- grid setpoint staat voorlopig op +50 W
+- de P1-meter is de meter op het netaansluitpunt
+
+BELANGRIJKE FUNCTIE
+
+De P1-netmeting moet in Venus OS verschijnen als een echte externe grid meter, niet alleen als losse MQTT-data.
+
+Maak daarvoor op de Cerbo GX een D-Bus-service met een servicenaam zoals:
+
+com.victronenergy.grid.powerlog
+
+De meting zal uiteindelijk door ESS gebruikt worden om de MultiPlus aan te sturen. Betrouwbaarheid, correcte tekenconventie, tijdigheid en veilig gedrag bij ontbrekende data zijn daarom belangrijk.
+
+FASE 1: ANALYSEER EERST DE BESTAANDE CODE
+
+Voordat je code aanpast:
+
+1. Inspecteer de volledige projectstructuur.
+2. Zoek waar:
+   - de seriële P1-poort wordt geopend;
+   - een volledig P1-telegram wordt herkend en gevalideerd;
+   - CRC-controle gebeurt;
+   - OBIS-records worden verwerkt;
+   - import- en exportvermogen beschikbaar zijn;
+   - waarden per fase beschikbaar zijn;
+   - CSV-logging en eventuele andere outputs plaatsvinden;
+   - configuratie en logging worden afgehandeld.
+3. Vat kort samen welke bestaande klassen en functies je gaat hergebruiken.
+4. Maak geen tweede P1-parser als de benodigde waarden al beschikbaar zijn.
+5. Houd de MQTT-functionaliteit los van de P1-parser en CSV-logging.
+
+Begin pas daarna met implementeren.
+
+FASE 2: MQTT-BROKER OP DE RASPBERRY PI
+
+Gebruik Mosquitto als lokale MQTT-broker op de Raspberry Pi.
+
+Lever installatie- en configuratie-instructies voor Raspberry Pi OS/Debian, bijvoorbeeld:
+
+sudo apt update
+sudo apt install mosquitto mosquitto-clients libmosquitto-dev
+
+Configureer Mosquitto in eerste instantie alleen voor het lokale LAN.
+
+Gebruik authenticatie met gebruikersnaam en wachtwoord. Plaats geen gebruikersnaam of wachtwoord hardcoded in de broncode.
+
+Maak duidelijk:
+
+- welk configuratiebestand voor Mosquitto nodig is;
+- hoe een MQTT-gebruiker wordt aangemaakt;
+- welke firewallpoort nodig is, normaal TCP 1883;
+- hoe Mosquitto wordt gestart en bij boot automatisch wordt gestart;
+- hoe de verbinding met mosquitto_pub en mosquitto_sub getest wordt.
+
+TLS mag als optionele vervolgstap worden beschreven, maar is niet vereist voor de eerste werking op een vertrouwd, geïsoleerd LAN.
+
+FASE 3: MQTT-PUBLISHER IN POWERLOG
+
+Gebruik de officiële C-library libmosquitto vanuit C++.
+
+Maak een aparte klasse, bijvoorbeeld:
+
+MqttGridPublisher
+
+De klasse moet:
+
+- mosquitto_lib_init() correct gebruiken;
+- een eigen Mosquitto-client aanmaken;
+- verbinden met een configureerbare broker;
+- automatische reconnect ondersteunen;
+- de netwerkloop zonder blokkering van de P1-reader uitvoeren;
+- fouten loggen zonder PowerLog te laten crashen;
+- verbindingstoestand bijhouden;
+- netjes afsluiten;
+- geen credentials naar logs schrijven;
+- thread-safe zijn als de bestaande architectuur dat vereist.
+
+Maak deze instellingen configureerbaar, bij voorkeur via het bestaande configuratiesysteem. Als dat ontbreekt, voeg dan een eenvoudig configuratiebestand toe:
+
+mqtt.enabled=true
+mqtt.host=127.0.0.1
+mqtt.port=1883
+mqtt.username=powerlog
+mqtt.password_file=/etc/powerlog/mqtt-password
+mqtt.client_id=powerlog-p1
+mqtt.base_topic=powerlog/grid
+mqtt.qos=0
+mqtt.retain=false
+mqtt.publish_interval_ms=1000
+mqtt.stale_timeout_ms=5000
+
+Lees het wachtwoord uit een bestand met beperkte rechten, niet rechtstreeks uit een command-lineargument.
+
+Publiceer alleen een nieuwe meting nadat:
+
+- een volledig P1-telegram is ontvangen;
+- de CRC geldig is, als CRC-controle in het project aanwezig is;
+- alle benodigde waarden uit hetzelfde telegram zijn verwerkt.
+
+Gebruik bij voorkeur één JSON-snapshot zodat alle fasen atomair bij elkaar horen.
+
+MQTT-topic:
+
+powerlog/grid/state
+
+Voorbeeldpayload:
+
+{
+  "timestamp": "2026-11-28T23:40:00+01:00",
+  "sequence": 123456,
+  "valid": true,
+  "phase_count": 3,
+  "power_w": 950.0,
+  "frequency_hz": 50.01,
+  "energy_import_kwh": 12345.678,
+  "energy_export_kwh": 2345.678,
+  "l1": {
+    "power_w": 720.0,
+    "voltage_v": 230.4,
+    "current_a": 3.2
+  },
+  "l2": {
+    "power_w": 380.0,
+    "voltage_v": 231.1,
+    "current_a": 1.8
+  },
+  "l3": {
+    "power_w": -150.0,
+    "voltage_v": 229.8,
+    "current_a": 0.7
+  }
+}
+
+TEKENCONVENTIE
+
+Gebruik overal exact deze conventie:
+
+- positief vermogen = import van het elektriciteitsnet;
+- negatief vermogen = export/injectie naar het elektriciteitsnet.
+
+Bereken:
+
+power_w = l1.power_w + l2.power_w + l3.power_w
+
+Gebruik de P1-waarden voor actuele afname en injectie om nettovermogen te berekenen. Documenteer duidelijk welke OBIS-codes uit de bestaande parser worden gebruikt.
+
+Als de P1-meter geen werkelijk nettovermogen per fase levert, bereken per fase:
+
+phase_power_w = phase_import_w - phase_export_w
+
+Gebruik doubles voor de interne meetwaarden.
+
+Publiceer geen NaN, Infinity of ongeldige JSON. Als een optionele waarde ontbreekt, gebruik dan null of laat het veld weg. Vermogen per fase en totaalvermogen zijn verplicht voor een geldige 3-fasenmeting.
+
+Publiceer ook een statusbericht:
+
+Topic:
+powerlog/grid/status
+
+Online payload:
+{
+  "online": true,
+  "version": "<PowerLog-versie>",
+  "timestamp": "<ISO-8601>"
+}
+
+Gebruik een MQTT Last Will voor:
+
+{
+  "online": false
+}
+
+Het statusbericht mag retained zijn. De actuele gridmeting hoeft niet retained te zijn, om te voorkomen dat de Cerbo na een herstart een oude vermogenswaarde als actuele meting gebruikt.
+
+FASE 4: ROBUUSTHEID EN FAIL-SAFE GEDRAG
+
+Deze data zal Victron ESS regelen. Implementeer daarom:
+
+1. Elke geldige snapshot krijgt:
+   - timestamp;
+   - oplopend sequence-nummer;
+   - valid-status.
+2. Als PowerLog tijdelijk geen geldige P1-data ontvangt:
+   - publiceer niet eindeloos de laatste oude waarde;
+   - publiceer na de ingestelde timeout een status met valid=false;
+   - log de reden.
+3. De MQTT-publisher mag de P1-reader nooit blokkeren.
+4. Als de broker niet bereikbaar is:
+   - blijf P1 uitlezen en CSV loggen;
+   - probeer automatisch opnieuw te verbinden;
+   - voorkom een onbeperkt groeiende message queue.
+5. Gebruik een beperkte queue of alleen de meest recente snapshot.
+6. Een vertraagde oude snapshot mag nooit een nieuwere snapshot overschrijven.
+7. Voeg duidelijke logging toe voor:
+   - MQTT connected;
+   - MQTT disconnected;
+   - reconnect;
+   - publish failure;
+   - stale P1 data;
+   - recovery.
+8. Zorg dat systemd PowerLog automatisch opnieuw kan starten bij een crash.
+
+FASE 5: MQTT-NAAR-VICTRON-D-BUS BRIDGE OP CERBO GX
+
+Maak daarnaast een aparte bridge voor Venus OS op de Cerbo GX.
+
+Gebruik bij voorkeur Python 3, tenzij de aanwezige Venus OS D-Bus-library een andere ondersteunde aanpak vereist.
+
+De bridge moet:
+
+- verbinden met de MQTT-broker op het IP-adres van de Raspberry Pi;
+- abonneren op powerlog/grid/state en powerlog/grid/status;
+- de JSON valideren;
+- de timestamp en sequence controleren;
+- stale data detecteren;
+- een Venus OS D-Bus-service registreren als een grid meter;
+- verschijnen als externe grid meter in de Cerbo Device List;
+- compatibel zijn met Venus OS GUI v2;
+- automatisch herstarten;
+- diagnostische logging bieden.
+
+Gebruik als servicenaam bijvoorbeeld:
+
+com.victronenergy.grid.powerlog
+
+Gebruik als zichtbare productnaam:
+
+PowerLog P1 Grid Meter
+
+Gebruik een stabiele DeviceInstance die configureerbaar is en niet botst met andere apparaten, bijvoorbeeld 40.
+
+Registreer minimaal passende D-Bus-paden voor een 3-fasen AC-gridmeter, waaronder:
+
+/DeviceInstance
+/ProductId
+/ProductName
+/CustomName
+/FirmwareVersion
+/HardwareVersion
+/Connected
+/Latency
+/UpdateIndex
+/Ac/Power
+/Ac/L1/Power
+/Ac/L2/Power
+/Ac/L3/Power
+/Ac/L1/Voltage
+/Ac/L2/Voltage
+/Ac/L3/Voltage
+/Ac/L1/Current
+/Ac/L2/Current
+/Ac/L3/Current
+/Ac/Frequency
+/Ac/Energy/Forward
+/Ac/Energy/Reverse
+
+Controleer aan de hand van de beschikbare Venus OS D-Bus-documentatie en geïnstalleerde velden of de exacte paden en betekenissen overeenkomen met een grid meter. Gebruik bestaande Victron helperbibliotheken zoals VeDbusService wanneer die op het systeem aanwezig zijn.
+
+Map de velden als volgt:
+
+MQTT power_w
+  -> /Ac/Power
+
+MQTT l1.power_w
+  -> /Ac/L1/Power
+
+MQTT l2.power_w
+  -> /Ac/L2/Power
+
+MQTT l3.power_w
+  -> /Ac/L3/Power
+
+MQTT l1.voltage_v
+  -> /Ac/L1/Voltage
+
+MQTT l2.voltage_v
+  -> /Ac/L2/Voltage
+
+MQTT l3.voltage_v
+  -> /Ac/L3/Voltage
+
+MQTT l1.current_a
+  -> /Ac/L1/Current
+
+MQTT l2.current_a
+  -> /Ac/L2/Current
+
+MQTT l3.current_a
+  -> /Ac/L3/Current
+
+MQTT frequency_hz
+  -> /Ac/Frequency
+
+MQTT energy_import_kwh
+  -> /Ac/Energy/Forward
+
+MQTT energy_export_kwh
+  -> /Ac/Energy/Reverse
+
+Controleer de door Venus OS verwachte tekenconventie voor com.victronenergy.grid. Als Venus OS positief vermogen als verbruik/import verwacht, behoud dan de PowerLog-conventie. Als Venus OS een andere conventie vereist, pas de omzetting uitsluitend in de bridge toe en documenteer dit nadrukkelijk.
+
+STALE-DATA-GEDRAG OP DE CERBO
+
+Dit is kritisch.
+
+Als gedurende meer dan mqtt.stale_timeout_ms geen nieuwe geldige snapshot is ontvangen:
+
+- zet /Connected op 0;
+- laat het apparaat duidelijk als disconnected/stale verschijnen;
+- stuur geen oude vermogenswaarde verder alsof die actueel is;
+- log een waarschuwing;
+- herstel automatisch zodra geldige nieuwe snapshots binnenkomen.
+
+Forceer bij stale data niet stilzwijgend 0 W als dat volgens Venus OS zou worden geïnterpreteerd als een betrouwbare nulmeting. Gebruik de correcte Victron-methode om de gridmeter als niet verbonden of ongeldig te markeren.
+
+Maak configuratie mogelijk via bijvoorbeeld:
+
+/data/etc/powerlog-grid-meter/config.ini
+
+Met minimaal:
+
+[mqtt]
+host=192.168.1.50
+port=1883
+username=powerlog
+password_file=/data/etc/powerlog-grid-meter/mqtt-password
+topic_state=powerlog/grid/state
+topic_status=powerlog/grid/status
+stale_timeout_seconds=5
+
+[device]
+device_instance=40
+custom_name=PowerLog P1 Grid Meter
+
+FASE 6: INSTALLATIE OP VENUS OS
+
+Lever concrete instructies en scripts voor:
+
+- mappen onder /data, zodat de configuratie persistent blijft;
+- installeren van de bridge;
+- executable permissions;
+- automatisch starten bij boot;
+- logging bekijken;
+- bridge opnieuw starten;
+- bridge volledig verwijderen;
+- controleren dat de service op D-Bus geregistreerd is;
+- controleren dat de gridmeter in de Device List verschijnt.
+
+Houd rekening met Venus OS-updates. Plaats eigen bestanden zoveel mogelijk onder /data en documenteer wat na een Venus OS-update gecontroleerd moet worden.
+
+Gebruik geen ongedocumenteerde wijzigingen aan systeembestanden als dat vermeden kan worden.
+
+FASE 7: TESTPLAN
+
+Maak een praktisch testplan met minstens deze stappen:
+
+1. MQTT-broker testen:
+   mosquitto_sub -h <PI-IP> -u powerlog -P '<password>' -v -t 'powerlog/grid/#'
+
+2. Controleren dat elke P1-update ongeveer één MQTT-snapshot oplevert.
+
+3. Controleren dat:
+   l1.power_w + l2.power_w + l3.power_w = power_w
+
+4. Importtest:
+   - schakel een bekende belasting van ongeveer 1000 W in;
+   - controleer dat power_w positief wordt;
+   - vergelijk met het scherm van de digitale meter.
+
+5. Exporttest:
+   - controleer onder veilige omstandigheden dat injectie negatief wordt weergegeven.
+
+6. Trek tijdelijk de P1-kabel uit:
+   - bridge moet na de timeout disconnected/stale worden;
+   - oude waarde mag niet actief blijven.
+
+7. Stop Mosquitto:
+   - PowerLog moet blijven draaien en P1/CSV blijven verwerken;
+   - publisher moet automatisch opnieuw verbinden.
+
+8. Herstart Raspberry Pi en Cerbo GX:
+   - alle services moeten automatisch terugkomen.
+
+9. Controleer op Cerbo:
+   - Device List toont "PowerLog P1 Grid Meter";
+   - L1/L2/L3 en totaal zijn correct;
+   - de gridmeter kan als externe netmeter gebruikt worden.
+
+10. Laat ESS eerst testen met:
+    - grid setpoint +50 W;
+    - inverter power tijdelijk beperkt tot ongeveer 500-1000 W;
+    - geen geforceerde netexport.
+
+11. Gebruik eerst een bekende huisbelasting en controleer dat:
+    - digitale meter ongeveer +50 W import toont;
+    - Cerbo ongeveer dezelfde waarde toont;
+    - MultiPlus het resterende vermogen levert.
+
+12. Als de regeling de verkeerde kant opgaat:
+    - stop de ESS-test onmiddellijk;
+    - controleer eerst de tekenconventie;
+    - verander niet willekeurig de ESS-instellingen.
+
+FASE 8: BUILD EN PROJECTINTEGRATIE
+
+Pas het bestaande buildsysteem aan, bijvoorbeeld CMake of Makefile, zonder bestaande builds te breken.
+
+Voeg de juiste linkdependency toe:
+
+-lmosquitto
+
+Lever:
+
+- alle aangepaste C++-bestanden;
+- eventuele nieuwe headerfiles;
+- buildconfiguratie;
+- voorbeeldconfiguratie;
+- Python bridge;
+- installatiescript voor Raspberry Pi;
+- installatiescript voor Cerbo GX;
+- systemd/service- of runit-configuratie die bij het doelplatform past;
+- README met installatie, configuratie, test en troubleshooting;
+- uninstall-instructies.
+
+Voeg unit tests toe voor minstens:
+
+- nettovermogen berekenen;
+- tekenconventie import/export;
+- JSON-serialisatie;
+- ontbrekende velden;
+- NaN/Infinity afwijzen;
+- stale timeout;
+- sequence-volgorde;
+- reconnectgedrag voor zover praktisch testbaar.
+
+FASE 9: WERKWIJZE
+
+Werk stapsgewijs:
+
+1. Analyseer eerst de bestaande repository.
+2. Toon een kort implementatieplan gebaseerd op de werkelijk gevonden bestanden en klassen.
+3. Pas daarna de code aan.
+4. Laat per aangepast bestand zien wat gewijzigd werd.
+5. Geef concrete buildcommando's.
+6. Geef installatiecommando's voor Raspberry Pi en Cerbo GX.
+7. Geef een checklist voor ingebruikname.
+8. Verzin geen bestaande klassennamen of variabelen voordat je de repository hebt geïnspecteerd.
+9. Behoud bestaande PowerLog-functionaliteit en codeconventies.
+10. Gebruik geen placeholders in de definitieve code, behalve waarden die werkelijk door de gebruiker moeten worden ingevuld, zoals IP-adres en wachtwoordbestand.

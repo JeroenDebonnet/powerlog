@@ -76,3 +76,33 @@ sudo systemctl start powerlog
 sudo systemctl status powerlog
 journalctl -u powerlog -f
 
+
+29/11/2026: MOSQUITO, ESS service maken
+=======================================
+sudo apt install mosquitto mosquitto-clients libmosquitto-dev
+sudo apt install python3-paho-mqtt
+sudo mosquitto_passwd -c /etc/mosquitto/passwd powerlog
+sudo nano /etc/mosquitto/conf.d/powerlog.conf
+
+inhoud:
+
+listener 1883
+allow_anonymous false
+password_file /etc/mosquitto/passwd
+
+sudo systemctl restart mosquitto
+sudo mosquitto -c /etc/mosquitto/mosquitto.conf -v
+sudo chown root:mosquitto /etc/mosquitto/passwd
+sudo chmod 640 /etc/mosquitto/passwd
+sudo systemctl restart mosquitto
+systemctl is-active mosquitto
+
+
+Meekijken:
+
+ mosquitto_sub -h localhost -p 1883 \
+  -u powerlog -P 'Djacom75!' \
+  -t 'powerlog/grid/#' -v
+
+
+

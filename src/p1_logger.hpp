@@ -4,6 +4,7 @@
 #include <array>
 #include <fstream>
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <string>
 
@@ -22,6 +23,13 @@ struct DailyEnergy
     std::array<std::optional<double>, 2> tariff_consumption_kwh{};
     std::array<std::optional<double>, 2> tariff_injection_kwh{};
     std::optional<double> gas_meter_m3;
+};
+
+struct GridReading
+{
+    std::array<PhasePower, 3> phases;
+    std::optional<double> energy_import_kwh;
+    std::optional<double> energy_export_kwh;
 };
 
 class P1Logger
@@ -63,6 +71,8 @@ public:
      * @return Dagtotalen en de laatst bekende T1/T2-meterstanden.
      */
     const DailyEnergy& daily_energy() const;
+
+    void set_grid_reading_callback(std::function<void(const GridReading&)> callback);
 
 private:
     /** Opent en configureert de seriële poort als non-blocking 8N1-verbinding.
@@ -117,6 +127,7 @@ private:
     int serial_fd_ = -1;
     std::string input_buffer_;
     std::array<PhasePower, 3> latest_phase_power_;
+    std::function<void(const GridReading&)> grid_reading_callback_;
     DailyEnergy daily_energy_;
     std::optional<std::chrono::system_clock::time_point> previous_energy_timestamp_;
     std::array<std::optional<double>, 3> previous_consumption_kw_;

@@ -408,11 +408,13 @@ Measurement find_measurement(const std::string& telegram, const std::string& obi
 
     while (std::getline(lines, line))
     {
-        const std::size_t code_position = line.find(obis_code);
+        const std::string prefix = obis_code == "24.2.3" ? ":" : "1-0:";
+        const std::size_t code_position = line.find(prefix + obis_code + "(");
         if (code_position == std::string::npos)
             continue;
 
-        const std::size_t unit_separator = line.find('*', code_position + obis_code.size());
+        const std::size_t unit_separator =
+            line.find('*', code_position + prefix.size() + obis_code.size() + 1);
         const std::size_t opening_parenthesis = line.rfind('(', unit_separator);
         const std::size_t closing_parenthesis = line.find(')', unit_separator);
         if (opening_parenthesis == std::string::npos ||
@@ -422,9 +424,14 @@ Measurement find_measurement(const std::string& telegram, const std::string& obi
 
         try
         {
+            const std::string value = line.substr(opening_parenthesis + 1,
+                                                  unit_separator - opening_parenthesis - 1);
+            std::size_t parsed = 0;
+            const double number = std::stod(value, &parsed);
+            if (parsed != value.size() || !std::isfinite(number))
+                return {};
             return {
-                std::stod(line.substr(opening_parenthesis + 1,
-                                      unit_separator - opening_parenthesis - 1)),
+                number,
                 line.substr(unit_separator + 1,
                             closing_parenthesis - unit_separator - 1)};
         }
@@ -694,6 +701,11 @@ const std::array<PhasePower, 3>& P1Logger::latest_phase_power() const
 const DailyEnergy& P1Logger::daily_energy() const
 {
     return daily_energy_;
+}
+
+void P1Logger::set_grid_reading_callback(std::function<void(const GridReading&)> callback)
+{
+    grid_reading_callback_ = std::move(callback);
 }
 
 void P1Logger::load_daily_energy(const std::filesystem::path& csv_path)
@@ -1033,6 +1045,38 @@ void P1Logger::write_csv_row(const std::string& telegram)
         throw std::runtime_error("fout bij schrijven naar CSV-bestand");
 
     write_telegram_if_due(telegram);
+
+    if (grid_reading_callback_)
+    {
+        GridReading reading;
+        const auto checked = [](const Measurement& measurement, const char* unit)
+            -> std::optional<double>
+        {
+            if (measurement.unit != unit || !measurement.value ||
+                !std::isfinite(*measurement.value) || *measurement.value < 0)
+                return std::nullopt;
+            return measurement.value;
+        };
+        for (std::size_t phase = 0; phase < reading.phases.size(); ++phase)
+        {
+            auto& target = reading.phases[phase];
+            target.consumption_kw = checked(find_measurement(telegram, phase_codes[phase][0]), "kW");
+            target.injection_kw = checked(find_measurement(telegram, phase_codes[phase][1]), "kW");
+            target.current_a = checked(find_measurement(telegram, phase_codes[phase][2]), "A");
+            target.voltage_v = checked(find_measurement(telegram, phase_codes[phase][3]), "V");
+        }
+        const auto sum_tariffs = [&](const auto& values) -> std::optional<double>
+        {
+            if (!values[0] || !values[1] || !std::isfinite(*values[0]) ||
+                !std::isfinite(*values[1]) || *values[0] < 0 || *values[1] < 0 ||
+                !std::isfinite(*values[0] + *values[1]))
+                return std::nullopt;
+            return *values[0] + *values[1];
+        };
+        reading.energy_import_kwh = sum_tariffs(tariff_readings.tariff_consumption_kwh);
+        reading.energy_export_kwh = sum_tariffs(tariff_readings.tariff_injection_kwh);
+        grid_reading_callback_(reading);
+    }
 }
 
 /** Verwerkt beschikbare seriële data zonder op nieuwe bytes te wachten.

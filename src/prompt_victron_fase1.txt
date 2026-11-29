@@ -1,0 +1,508 @@
+Ik wil mijn bestaande C++ PowerLog-project uitbreiden met MQTT-publicatie van de actuele P1-netmeting.
+
+BELANGRIJK:
+- Wijzig alleen de Raspberry Pi / PowerLog C++-kant.
+- Maak nog GEEN Cerbo GX-, Venus OS-, Python- of D-Bus-code.
+- De MQTT broker Mosquitto draait al lokaal op de Raspberry Pi op poort 1883.
+- libmosquitto-dev is geïnstalleerd.
+- Authenticatie met username/password werkt.
+- CMake is aanwezig.
+- De bestaande P1-uitlezing en CSV-logging moeten intact blijven.
+
+==================================================
+1. ANALYSEER EERST DE BESTAANDE POWERLOG CODE
+==================================================
+
+Inspecteer eerst de volledige repository.
+
+Zoek specifiek:
+- waar de seriële P1-poort gelezen wordt;
+- hoe een volledig P1-telegram wordt gedetecteerd;
+- of CRC-validatie gebeurt en waar;
+- waar de OBIS-records geparsed worden;
+- waar importvermogen en exportvermogen worden opgeslagen;
+- welke waarden per fase L1/L2/L3 beschikbaar zijn;
+- waar spanning en stroom per fase beschikbaar zijn;
+- waar cumulatieve import/export kWh beschikbaar zijn;
+- waar CSV-logging gebeurt;
+- welk configuratiesysteem al bestaat;
+- welk loggingmechanisme al bestaat;
+- welk buildsysteem gebruikt wordt.
+
+Maak eerst een kort implementatieplan gebaseerd op de WERKELIJK gevonden classes, functies en bestanden.
+
+Verzin geen nieuwe namen voor reeds bestaande P1-data als die data al beschikbaar is.
+
+Maak GEEN tweede P1-parser.
+
+==================================================
+2. DOELARCHITECTUUR
+==================================================
+
+De gewenste keten voor dit deel is uitsluitend:
+
+Belgische digitale elektriciteitsmeter
+    -> P1
+    -> bestaande PowerLog C++ applicatie
+    -> MQTT publisher
+    -> lokale Mosquitto broker op Raspberry Pi
+
+De Cerbo GX-integratie komt later en hoort NIET bij deze taak.
+
+==================================================
+3. MAAK EEN APARTE MQTT-KLASSE
+==================================================
+
+Maak een nette aparte C++ klasse, bijvoorbeeld:
+
+MqttGridPublisher
+
+Bij voorkeur:
+
+MqttGridPublisher.h
+MqttGridPublisher.cpp
+
+Gebruik libmosquitto, NIET Python en NIET shell-commando's zoals mosquitto_pub.
+
+De klasse moet:
+- mosquitto_lib_init() correct initialiseren;
+- een Mosquitto client aanmaken;
+- username/password authenticatie ondersteunen;
+- automatisch reconnecten;
+- de netwerkloop gebruiken zonder de P1-reader te blokkeren;
+- fouten loggen zonder PowerLog te laten crashen;
+- correct afsluiten;
+- reconnects loggen;
+- publish-fouten loggen;
+- geen wachtwoorden naar de log schrijven;
+- veilig omgaan met broker-uitval;
+- niet onbeperkt MQTT-berichten bufferen.
+
+Als MQTT uitvalt moet PowerLog gewoon:
+- P1 blijven uitlezen;
+- CSV blijven loggen;
+- andere bestaande functionaliteit blijven uitvoeren.
+
+==================================================
+4. CONFIGURATIE
+==================================================
+
+Gebruik indien mogelijk het bestaande configuratiesysteem van PowerLog.
+
+Voeg deze parameters toe:
+
+mqtt.enabled=true
+mqtt.host=127.0.0.1
+mqtt.port=1883
+mqtt.username=powerlog
+mqtt.password_file=/etc/powerlog/mqtt-password
+mqtt.client_id=powerlog-p1
+mqtt.base_topic=powerlog/grid
+mqtt.qos=0
+mqtt.retain=false
+mqtt.publish_interval_ms=1000
+mqtt.stale_timeout_ms=5000
+
+BELANGRIJK:
+Het echte MQTT-wachtwoord mag NIET:
+- hardcoded in C++ staan;
+- in Git terechtkomen;
+- in de logfile verschijnen;
+- als command line argument zichtbaar zijn.
+
+Lees het wachtwoord uit:
+
+/etc/powerlog/mqtt-password
+
+Controleer en documenteer aanbevolen permissies, bijvoorbeeld:
+- alleen leesbaar voor de gebruiker waaronder PowerLog draait.
+
+Als mqtt.enabled=false is, moet PowerLog normaal blijven functioneren zonder MQTT.
+
+==================================================
+5. PUBLISH MOMENT
+==================================================
+
+Publiceer alleen nadat een VOLLEDIG geldig P1-telegram verwerkt is.
+
+Als PowerLog al CRC controleert:
+- publiceer uitsluitend telegrammen met geldige CRC.
+
+Alle waarden in één MQTT-snapshot moeten uit hetzelfde P1-telegram komen.
+
+Publiceer NIET iedere afzonderlijke OBIS-regel meteen.
+
+Doel:
+één coherente momentopname per geldig P1-telegram.
+
+Als de P1 meter sneller dan publish_interval_ms updates levert, mag maximaal volgens publish_interval_ms gepubliceerd worden.
+
+==================================================
+6. MQTT TOPICS
+==================================================
+
+Gebruik:
+
+powerlog/grid/state
+
+voor de actuele meetwaarden.
+
+Gebruik:
+
+powerlog/grid/status
+
+voor de status van PowerLog/MQTT.
+
+Gebruik voor status een MQTT Last Will zodat clients kunnen detecteren dat PowerLog onverwacht weggevallen is.
+
+==================================================
+7. JSON FORMAT VOOR GRID STATE
+==================================================
+
+Publiceer één JSON-object.
+
+Gebruik de JSON-library die eventueel al in het project aanwezig is.
+
+Als er nog geen JSON-library gebruikt wordt, controleer eerst of nlohmann/json beschikbaar is en gebruik bij voorkeur die bibliotheek.
+
+Gewenst formaat:
+
+{
+  "timestamp": "2026-11-29T00:20:00+01:00",
+  "sequence": 123456,
+  "valid": true,
+  "phase_count": 3,
+  "power_w": 950.0,
+  "frequency_hz": 50.01,
+  "energy_import_kwh": 12345.678,
+  "energy_export_kwh": 2345.678,
+
+  "l1": {
+    "power_w": 720.0,
+    "voltage_v": 230.4,
+    "current_a": 3.2
+  },
+
+  "l2": {
+    "power_w": 380.0,
+    "voltage_v": 231.1,
+    "current_a": 1.8
+  },
+
+  "l3": {
+    "power_w": -150.0,
+    "voltage_v": 229.8,
+    "current_a": 0.7
+  }
+}
+
+==================================================
+8. ZEER BELANGRIJK: TEKENCONVENTIE
+==================================================
+
+Overal geldt:
+
+POSITIEF vermogen = import / verbruik vanuit het elektriciteitsnet.
+
+NEGATIEF vermogen = export / injectie naar het elektriciteitsnet.
+
+Voorbeeld:
+
+L1 = +720 W
+L2 = +380 W
+L3 = -150 W
+
+Dan:
+
+total = 720 + 380 - 150 = +950 W
+
+Dus:
+
+power_w = +950 W
+
+betekent 950 W afname vanuit het elektriciteitsnet.
+
+Als de bestaande P1 parser afzonderlijk import en export per fase levert:
+
+phase_power_w = import_power_w - export_power_w
+
+Bereken daarna:
+
+power_w =
+    l1.power_w +
+    l2.power_w +
+    l3.power_w
+
+Gebruik NIET blind een ander bestaand totaalveld als dat een andere betekenis of tekenconventie heeft.
+
+Documenteer exact welke bestaande PowerLog/P1-waarden gebruikt zijn.
+
+==================================================
+9. ONTBREKENDE P1-WAARDEN
+==================================================
+
+Voor ESS zijn deze waarden het belangrijkst:
+
+VERPLICHT:
+- l1.power_w
+- l2.power_w
+- l3.power_w
+- power_w
+
+OPTIONEEL:
+- voltage per fase
+- current per fase
+- frequency
+- import energy
+- export energy
+
+Als een optionele waarde niet beschikbaar is:
+- publiceer null;
+of
+- laat het veld weg.
+
+Publiceer nooit:
+- NaN
+- Infinity
+- ongeldige JSON
+- niet-geïnitialiseerde waarden.
+
+Als één van de noodzakelijke powerwaarden ontbreekt, publiceer de snapshot niet als valid=true.
+
+==================================================
+10. STATUS TOPIC
+==================================================
+
+Publiceer na succesvolle MQTT-verbinding:
+
+Topic:
+
+powerlog/grid/status
+
+Payload bijvoorbeeld:
+
+{
+  "online": true,
+  "valid_p1": true,
+  "version": "<PowerLog-versie>",
+  "timestamp": "<ISO-8601 timestamp>"
+}
+
+Gebruik retained=true voor het statusbericht.
+
+Configureer een MQTT Last Will:
+
+Topic:
+
+powerlog/grid/status
+
+Payload:
+
+{
+  "online": false
+}
+
+met retained=true.
+
+Gebruik GEEN retained messages voor:
+
+powerlog/grid/state
+
+Dit is belangrijk omdat een toekomstige Cerbo GX nooit een oude grid-powerwaarde als actuele meting mag ontvangen.
+
+==================================================
+11. STALE P1 DATA
+==================================================
+
+Gebruik:
+
+mqtt.stale_timeout_ms=5000
+
+Als gedurende meer dan deze tijd geen nieuw geldig P1-telegram ontvangen is:
+
+- publiceer geen oude meetwaarden opnieuw alsof ze actueel zijn;
+- zet valid_p1=false in het statusbericht;
+- log een waarschuwing;
+- herstel automatisch als nieuwe geldige telegrammen terugkomen.
+
+Nooit automatisch grid power = 0 W publiceren omdat P1 ontbreekt.
+
+0 W is een echte geldige meting en mag niet gebruikt worden om "geen data" aan te geven.
+
+==================================================
+12. MQTT UITVAL
+==================================================
+
+Als Mosquitto niet bereikbaar is:
+
+PowerLog MOET blijven werken.
+
+Dus:
+- P1-reader blijft draaien;
+- CSV logging blijft draaien;
+- MQTT errors veroorzaken geen exit;
+- reconnect automatisch;
+- gebruik backoff zodat niet duizenden reconnect pogingen per seconde gebeuren;
+- voorkom onbeperkte message queue groei.
+
+Het is prima om bij disconnect alleen de meest recente snapshot te bewaren.
+
+Na reconnect hoeft oude historische MQTT-data NIET alsnog gepubliceerd te worden.
+
+Publiceer alleen de meest recente actuele toestand.
+
+==================================================
+13. THREADING
+==================================================
+
+Controleer eerst de bestaande architectuur.
+
+Blokkeer de P1 reader nooit op MQTT netwerk-I/O.
+
+Gebruik bij voorkeur libmosquitto's async/background network loop als dat goed past bij de huidige architectuur.
+
+Als threads nodig zijn:
+- gebruik RAII;
+- voorkom data races;
+- bescherm gedeelde data correct;
+- zorg voor nette shutdown.
+
+==================================================
+14. CMAKE / BUILD
+==================================================
+
+Pas het bestaande CMake-systeem minimaal aan.
+
+Gebruik bij voorkeur pkg-config:
+
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(MOSQUITTO REQUIRED libmosquitto)
+
+Voeg de juiste include directories en libraries toe.
+
+Of gebruik een andere nette CMake-methode als dat beter aansluit bij de bestaande CMakeLists.txt.
+
+De uiteindelijke executable moet tegen libmosquitto linken.
+
+Breek bestaande builds niet.
+
+Geef na de wijzigingen concrete buildcommando's.
+
+Bijvoorbeeld, alleen als dit overeenkomt met het bestaande project:
+
+mkdir -p build
+cd build
+cmake ..
+cmake --build . -j$(nproc)
+
+==================================================
+15. TESTS
+==================================================
+
+Voeg waar praktisch unit tests toe voor:
+
+1. import/export tekenconventie;
+2. nettovermogen per fase;
+3. totaalvermogen;
+4. JSON serialisatie;
+5. ontbrekende verplichte waarden;
+6. NaN rejection;
+7. stale timeout;
+8. sequence increment.
+
+Gebruik bijvoorbeeld deze test:
+
+L1 = +1200 W
+L2 = -700 W
+L3 = -450 W
+
+Verwacht:
+
+power_w = +50 W
+
+Een andere test:
+
+L1 = -500 W
+L2 = -200 W
+L3 = +100 W
+
+Verwacht:
+
+power_w = -600 W
+
+==================================================
+16. HANDMATIGE MQTT TEST
+==================================================
+
+Na implementatie wil ik op de Raspberry Pi kunnen uitvoeren:
+
+mosquitto_sub -h localhost -p 1883 \
+  -u powerlog \
+  -P '<PASSWORD>' \
+  -t 'powerlog/grid/#' -v
+
+En ongeveer iedere seconde een actuele state zien zoals:
+
+powerlog/grid/state {"timestamp":"...","sequence":123,"valid":true,...}
+
+Controleer dat:
+
+l1.power_w + l2.power_w + l3.power_w == power_w
+
+binnen een kleine floating point tolerantie.
+
+==================================================
+17. IMPLEMENTATIEWIJZE
+==================================================
+
+Werk als volgt:
+
+STAP 1
+Analyseer eerst de repository.
+
+Geef mij:
+- welke bestanden relevant zijn;
+- welke P1-variabelen reeds bestaan;
+- waar een P1-telegram volledig verwerkt is;
+- hoe de build werkt;
+- waar MQTT het best geïntegreerd wordt.
+
+Wijzig in deze eerste stap nog niets.
+
+STAP 2
+Geef een concreet implementatieplan met exacte bestandsnamen.
+
+STAP 3
+Pas pas daarna de bestanden aan.
+
+STAP 4
+Toon een korte samenvatting van iedere wijziging.
+
+STAP 5
+Bouw het project en los compiler/linker errors op.
+
+STAP 6
+Geef exact de commando's waarmee ik MQTT-output live kan verifiëren.
+
+==================================================
+18. SCOPE
+==================================================
+
+NIET IMPLEMENTEREN IN DEZE TAAK:
+
+- Cerbo GX code
+- Venus OS code
+- D-Bus
+- com.victronenergy.grid
+- Python bridge
+- Victron ESS configuratie
+- Docker
+- Home Assistant
+- Node-RED
+- Grafana
+
+Alleen:
+
+P1 -> bestaande PowerLog C++ -> libmosquitto -> Mosquitto broker
+
+Behoud alle bestaande PowerLog-functionaliteit.

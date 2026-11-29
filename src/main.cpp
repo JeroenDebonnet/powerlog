@@ -1,6 +1,9 @@
 #include "p1_logger.hpp"
 #include "freenove_lcd.hpp"
 #include "terminal_display.hpp"
+#ifdef POWERLOG_WITH_MQTT
+#include "mqtt_grid_publisher.hpp"
+#endif
 
 #include <chrono>
 #include <csignal>
@@ -45,6 +48,28 @@ int main(int argc, char* argv[])
     {
         const int baud_rate = argc >= 4 ? std::stoi(argv[3]) : 115200;
         P1Logger logger(argv[1], argc >= 3 ? argv[2] : "", baud_rate);
+#ifdef POWERLOG_WITH_MQTT
+        std::unique_ptr<MqttGridPublisher> mqtt;
+        try
+        {
+            const char* configured_path = std::getenv("POWERLOG_MQTT_CONFIG");
+            const auto config = load_mqtt_config(
+                configured_path ? configured_path : "/etc/powerlog/mqtt.conf",
+                configured_path != nullptr);
+            if (config.enabled)
+            {
+                mqtt = std::make_unique<MqttGridPublisher>(config);
+                logger.set_grid_reading_callback([&mqtt](const GridReading& reading)
+                {
+                    mqtt->submit(reading);
+                });
+            }
+        }
+        catch (const std::exception& error)
+        {
+            std::cerr << "waarschuwing: MQTT uitgeschakeld: " << error.what() << '\n';
+        }
+#endif
         const std::string i2c_device = argc >= 5 ? argv[4] : "/dev/i2c-1";
         const auto i2c_address = argc == 6
                                      ? static_cast<std::uint8_t>(std::stoul(argv[5], nullptr, 0))
@@ -71,6 +96,10 @@ int main(int argc, char* argv[])
         while (keep_running != 0)
         {
             logger.run();
+#ifdef POWERLOG_WITH_MQTT
+            if (mqtt)
+                mqtt->poll();
+#endif
             const auto now = std::chrono::steady_clock::now();
             if (now >= next_display_update)
             {

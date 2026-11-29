@@ -1,0 +1,11 @@
+mqtt.enabled=false
+mqtt.host=127.0.0.1
+mqtt.port=1883
+mqtt.username=powerlog
+mqtt.password_file=/etc/powerlog/mqtt-password
+mqtt.client_id=powerlog-p1
+mqtt.base_topic=powerlog/grid
+mqtt.qos=0
+mqtt.retain=false
+mqtt.publish_interval_ms=1000
+mqtt.stale_timeout_ms=5000
